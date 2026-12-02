@@ -639,6 +639,8 @@ class BioStatExplorer(QMainWindow):
                                       "Density (overlaid)", "Ridge plot",
                                       "Stacked Bar", "Stacked Histogram",
                                       "Heatmap", "Volcano Plot", "Dendrogram", "Network Graph",
+                                      PlottingEngine.PCA_SCORES,
+                                      PlottingEngine.PCA_SCREE,
                                       "Venn diagram", "UpSet plot",
                                       "Model vs Measured",
                                       "Model vs Measured (bars)"])
@@ -695,6 +697,58 @@ class BioStatExplorer(QMainWindow):
             "The measurement drawn as the area of each bubble.")
         self._size_label = QLabel("Bubble size")
         f.addRow(self._size_label, self.size_selector)
+        # --- PCA only ---
+        # Which measurements go into the decomposition. A PCA is only as
+        # meaningful as its inputs, and the one mistake that quietly
+        # ruins one is letting an index column — a replicate number, a
+        # well position — in as if it were a measurement. Those start
+        # unticked rather than hidden, so the choice is visible and
+        # reversible.
+        self.pca_feature_list = QListWidget()
+        self.pca_feature_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.NoSelection)
+        self.pca_feature_list.setMaximumHeight(132)
+        self.pca_feature_list.setToolTip(
+            "The measurements the components are built from. Index "
+            "columns such as a replicate number start unticked — they "
+            "carry no measurement and would add an axis of noise.")
+        self.pca_feature_list.itemChanged.connect(self._on_pca_features_changed)
+        self._pca_features_label = QLabel("Features")
+        f.addRow(self._pca_features_label, self.pca_feature_list)
+        # Which two components to put on the axes. PC1 vs PC2 by default,
+        # but the separation of interest is not always in the first two.
+        self.pc_x_spin = QSpinBox()
+        self.pc_x_spin.setRange(1, 50)
+        self.pc_x_spin.setValue(1)
+        self.pc_x_spin.setPrefix("PC")
+        self.pc_x_spin.valueChanged.connect(self.update_plot)
+        self.pc_y_spin = QSpinBox()
+        self.pc_y_spin.setRange(1, 50)
+        self.pc_y_spin.setValue(2)
+        self.pc_y_spin.setPrefix("PC")
+        self.pc_y_spin.valueChanged.connect(self.update_plot)
+        _pc_row = QHBoxLayout()
+        _pc_row.setContentsMargins(0, 0, 0, 0)
+        _pc_row.addWidget(self.pc_x_spin)
+        _pc_row.addWidget(QLabel("vs"))
+        _pc_row.addWidget(self.pc_y_spin)
+        _pc_row.addStretch(1)
+        self._pc_axes_widget = QWidget()
+        self._pc_axes_widget.setLayout(_pc_row)
+        self._pc_axes_label = QLabel("Components")
+        f.addRow(self._pc_axes_label, self._pc_axes_widget)
+        self.pca_loadings_cb = check("Show loading arrows")
+        self.pca_loadings_cb.setChecked(True)
+        self.pca_loadings_cb.setToolTip(
+            "Each measurement as an arrow, showing which ones drive the "
+            "separation and which move together.")
+        f.addRow("", self.pca_loadings_cb)
+        self.pca_ellipses_cb = check("Show 95% ellipses")
+        self.pca_ellipses_cb.setToolTip(
+            "A confidence ellipse per group, drawn where a group has at "
+            "least three points.")
+        f.addRow("", self.pca_ellipses_cb)
+
         self.hue_selector = combo(self.update_plot)
         self.hue_selector.setToolTip("Splits each X group into coloured bars/boxes")
         f.addRow("Color by", self.hue_selector)
@@ -1826,9 +1880,48 @@ class BioStatExplorer(QMainWindow):
         self.y_selector.blockSignals(False)
         self._rebuild_predicted_selectors(metric_candidates)
         self._rebuild_size_selector(metric_candidates)
+        self._rebuild_pca_features(metric_candidates)
         self.rebuild_hue_and_pairing_selectors()
         self.rebuild_reference_selector()
         self.update_plot()
+
+    def _rebuild_pca_features(self, metric_candidates):
+        """The measurements offered to the PCA, with sensible ones ticked.
+
+        A tick the user has already changed is kept, so adjusting a filter
+        or switching chart does not quietly re-tick a column they had
+        just excluded. Only columns new to the list get the default.
+        """
+        previous = {}
+        for i in range(self.pca_feature_list.count()):
+            item = self.pca_feature_list.item(i)
+            previous[item.text()] = item.checkState() == Qt.CheckState.Checked
+
+        self.pca_feature_list.blockSignals(True)
+        self.pca_feature_list.clear()
+        for name in metric_candidates:
+            item = QListWidgetItem(str(name))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            on = previous.get(str(name),
+                              PlottingEngine.pca_feature_default(name))
+            item.setCheckState(Qt.CheckState.Checked if on
+                               else Qt.CheckState.Unchecked)
+            self.pca_feature_list.addItem(item)
+        self.pca_feature_list.blockSignals(False)
+
+    def _on_pca_features_changed(self, _item=None):
+        """Redraw when a feature is ticked, but not while rebuilding."""
+        if getattr(self, "_building", False):
+            return
+        self.update_plot()
+
+    def get_pca_features(self):
+        """The ticked measurements, or None to let the engine decide."""
+        picked = [self.pca_feature_list.item(i).text()
+                  for i in range(self.pca_feature_list.count())
+                  if self.pca_feature_list.item(i).checkState()
+                  == Qt.CheckState.Checked]
+        return picked or None
 
     def _rebuild_size_selector(self, metric_candidates):
         """The numeric columns a bubble's area can be taken from."""
@@ -1900,6 +1993,20 @@ class BioStatExplorer(QMainWindow):
         "Volcano Plot": "X = log2 fold change column, Metric = p-value column; "
                         "Color by labels the points.",
         "Dendrogram": "Clusters the X groups using every numeric column.",
+        PlottingEngine.PCA_SCORES:
+            "One point per row, placed by all the measurements at once "
+            "and coloured by X (or Color by). Replicates of a condition "
+            "landing together is the thing to look for. The arrows are "
+            "the measurements: ones pointing the same way move together, "
+            "and a point far along an arrow is high in it. Everything is "
+            "z-scored first, so a channel reading in the thousands does "
+            "not outvote an OD. Click a point to read the row behind it, "
+            "its component scores included.",
+        PlottingEngine.PCA_SCREE:
+            "How much of the variance each component carries, with the "
+            "running total. The check on the score plot: if PC1 and PC2 "
+            "between them hold little of the variance, a tidy-looking "
+            "score plot is not saying much.",
         "Network Graph": "Correlations between all numeric columns.",
         "Stacked Histogram": "Distribution of the Metric, stacked by Color by "
                              "(or by X).",
@@ -1981,6 +2088,14 @@ class BioStatExplorer(QMainWindow):
         # cannot draw.
         for w in (self._size_label, self.size_selector):
             w.setVisible(chart == "Bubble chart")
+        pca = chart in PlottingEngine.PCA_CHARTS
+        for w in (self._pca_features_label, self.pca_feature_list):
+            w.setVisible(pca)
+        # The scree shows every component at once, so choosing two axes
+        # and drawing arrows mean nothing there.
+        for w in (self._pc_axes_label, self._pc_axes_widget,
+                  self.pca_loadings_cb, self.pca_ellipses_cb):
+            w.setVisible(chart == PlottingEngine.PCA_SCORES)
         self._fold_band_widget.setVisible(chart == "Model vs Measured")
         self.fold_band_spin.setEnabled(self.fold_band_cb.isChecked())
         for w in [self._break_section, self.axis_break_cb] + self._break_rows:
@@ -2538,6 +2653,11 @@ class BioStatExplorer(QMainWindow):
             "size": (self.size_selector.currentText()
                      if self.size_selector.currentText() != NO_SELECTION
                      else None),
+            "pca_features": self.get_pca_features(),
+            "pc_x": self.pc_x_spin.value(),
+            "pc_y": self.pc_y_spin.value(),
+            "pca_loadings": self.pca_loadings_cb.isChecked(),
+            "pca_ellipses": self.pca_ellipses_cb.isChecked(),
             "hue": self.get_hue(),
             "reference": self.get_reference(),
             "pairing": self.get_pairing_col(),
@@ -2619,6 +2739,10 @@ class BioStatExplorer(QMainWindow):
             replicate_col=spec.get("replicate"),
             curve_model=spec.get("curve_model"),
             size_col=spec.get("size"),
+            pca_features=spec.get("pca_features"),
+            pc_x=spec.get("pc_x", 1), pc_y=spec.get("pc_y", 2),
+            pca_loadings=spec.get("pca_loadings", True),
+            pca_ellipses=spec.get("pca_ellipses", False),
             log_x=bool(spec.get("log_x")))
         return y_col
 
@@ -2629,6 +2753,10 @@ class BioStatExplorer(QMainWindow):
         df = self.get_active_plot_df()
         spec = self.plot_spec()
         x_col, metrics = spec["x"], spec["metrics"]
+        # A PCA already uses every chosen measurement at once, so "show
+        # all metrics" would draw the identical plot once per metric.
+        if spec["chart"] in PlottingEngine.PCA_CHARTS and metrics:
+            metrics = metrics[:1]
 
         if df is None or df.empty or not x_col or not metrics:
             self.plot_figure.clf()
@@ -3001,6 +3129,37 @@ class BioStatExplorer(QMainWindow):
         finally:
             for w in widgets:
                 w.blockSignals(False)
+        # Restored before the generic loop, because the feature ticks are
+        # a list rather than a flag and the spins are not checkboxes. A
+        # project saved before PCA existed has none of these keys, and
+        # then the controls are left as they are.
+        if "pc_x" in sp or "pc_y" in sp:
+            for spinbox, key, fallback in ((self.pc_x_spin, "pc_x", 1),
+                                           (self.pc_y_spin, "pc_y", 2)):
+                spinbox.blockSignals(True)
+                try:
+                    spinbox.setValue(int(sp.get(key, fallback)))
+                except (TypeError, ValueError):
+                    spinbox.setValue(fallback)
+                spinbox.blockSignals(False)
+        for cb, key, fallback in ((self.pca_loadings_cb, "pca_loadings", True),
+                                  (self.pca_ellipses_cb, "pca_ellipses",
+                                   False)):
+            if key in sp:
+                cb.blockSignals(True)
+                cb.setChecked(bool(sp.get(key, fallback)))
+                cb.blockSignals(False)
+        wanted = sp.get("pca_features")
+        if wanted:
+            wanted = {str(c) for c in wanted}
+            self.pca_feature_list.blockSignals(True)
+            for i in range(self.pca_feature_list.count()):
+                item = self.pca_feature_list.item(i)
+                item.setCheckState(Qt.CheckState.Checked
+                                   if item.text() in wanted
+                                   else Qt.CheckState.Unchecked)
+            self.pca_feature_list.blockSignals(False)
+
         checks = ((self.show_all_metrics_cb, "all_metrics"), (self.normalize_ref_cb, "normalize"),
                   (self.log_scale_cb, "log"), (self.bw_mode_cb, "bw"),
                   (self.show_pvalue_cb, "show_p"), (self.show_ns_cb, "show_ns"),
@@ -3483,6 +3642,31 @@ def selftest():
         ExportEngine.save_figure_to(fig, os.path.join(d, "f." + fmt), fmt, dpi=100)
     checks["export"] = all(os.path.getsize(os.path.join(d, "f." + f)) > 500
                            for f in ("png", "svg", "pdf", "tiff"))
+    # PCA: checked against a known answer rather than merely for not
+    # raising. Two features built from one latent variable plus a third
+    # of pure noise must put almost all the variance on PC1, and the
+    # ratios must sum to 1 — which is what catches a normalisation or
+    # singular-value mistake.
+    rng_ = np.random.default_rng(0)
+    lat = rng_.normal(size=30)
+    pca_df = pd.DataFrame({"g": ["A", "B", "C"] * 10,
+                           "rep": list(range(1, 11)) * 3,
+                           "x1": lat * 2 + rng_.normal(0, .05, 30),
+                           "x2": lat * 3 + rng_.normal(0, .05, 30),
+                           "x3": rng_.normal(0, 1, 30)})
+    _frame, Z, feats, _notes = PlottingEngine._pca_matrix(pca_df, "g", "x1",
+                                                          None)
+    _scores, _load, expl = PlottingEngine._pca_fit(Z)
+    checks["pca"] = (Z is not None and abs(expl.sum() - 1) < 1e-9
+                     and expl[0] > 0.60 and "rep" not in feats
+                     and len(feats) == 3)
+    for chart in PlottingEngine.PCA_CHARTS:
+        fig_p, ax_p = plt.subplots()
+        PlottingEngine.generate_plot(pca_df, chart, "g", "x1", ax_p,
+                                     pca_ellipses=True)
+        checks["pca"] = checks["pca"] and bool(ax_p.get_title())
+        plt.close(fig_p)
+
     import openpyxl, reportlab, statsmodels  # noqa: F401  (bundled?)
     ok = all(checks.values())
     print(("selftest OK " if ok else "selftest FAILED ") + str(checks))

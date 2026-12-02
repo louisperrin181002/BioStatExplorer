@@ -55,8 +55,8 @@ changes asks to save.
 Bar, box, violin, beeswarm, box + swarm, **raincloud**, **dot plot**,
 scatter, **bubble chart**, line, growth curve, **density (overlaid)**,
 **ridge plot**, stacked bar, stacked histogram, heatmap, volcano,
-dendrogram, correlation network, **Venn diagram**, **UpSet plot**, and
-the two model-vs-measured charts. Significance brackets are drawn on
+dendrogram, correlation network, **PCA (scores)**, **PCA (scree)**,
+**Venn diagram**, **UpSet plot**, and the two model-vs-measured charts. Significance brackets are drawn on
 bar, box, violin, beeswarm, box + swarm and raincloud.
 
 A few need a column that the others do not:
@@ -74,13 +74,51 @@ A few need a column that the others do not:
   not comparable between rows; positions and widths are.
 * **Dot plot** is not anchored at zero, which is why it suits fold
   changes and normalised values that bars would misrepresent.
+* **PCA** takes a **Features** list instead of a single Metric — see
+  below.
+
+### PCA
+
+One point per row, placed by all the chosen measurements at once and
+coloured by X (or Color by). What to look for is whether replicates of a
+condition land together, and which conditions separate.
+
+* **Features** picks the measurements the components are built from.
+  Columns whose name says they *index* a reading rather than being one —
+  `replicate`, `well`, `row`, `column`, `plate`, `cycle` — start
+  **unticked**, because a replicate number carried in as if it were a
+  measurement adds a whole axis of nothing, and it is the easiest way to
+  get a PCA quietly wrong. They are unticked, not hidden: tick one back
+  if you mean it. A tick you change is kept when filters change.
+* Everything is **z-scored** before the decomposition, so a fluorescence
+  channel reading in the thousands does not outvote an OD600 near 0.5
+  purely because of its units.
+* **Loading arrows** are the measurements. Arrows pointing the same way
+  move together; a point far along an arrow is high in that measurement.
+* **Components** chooses which two go on the axes — the separation of
+  interest is not always in the first two. Asking for a component that
+  does not exist falls back to PC1 vs PC2 and says so on the plot.
+* **95% ellipses** are drawn per group where a group has at least three
+  points.
+* Rows with a gap in any chosen measurement are **left out** (a PCA
+  cannot place an incomplete row), and **constant columns** are dropped.
+  Both counts are stated on the plot rather than applied silently.
+* **PCA (scree)** is the check on the score plot: if PC1 and PC2 between
+  them hold little of the variance, a tidy-looking score plot is not
+  saying much. It marks how many components reach 80%.
+
+The component scores match scikit-learn's `PCA` to within 1e-9, which
+the self-test asserts; the signs are fixed deterministically so that
+re-drawing after a filter change cannot flip the plot and look like the
+result moved.
 
 ## Clicking a point
 
 Click any data point to have it named: the label gives the row's
 identifier and its values, straight from the sheet. It works the same on
 a volcano point, a bubble, a dot in a swarm or a raincloud, a scatter
-point and a point on the model-vs-measured chart. On a line or growth
+point, a **PCA score** (whose label adds its component scores) and a
+point on the model-vs-measured chart. On a line or growth
 curve the markers are means, and the label says so — it gives the mean,
 the error and the number of replicates behind it rather than pretending
 to show one reading. Click anywhere else to take the label away.

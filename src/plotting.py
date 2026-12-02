@@ -160,7 +160,15 @@ class PlottingEngine:
     SELF_DRAWN = ("Heatmap", "Volcano Plot", "Dendrogram", "Network Graph",
                   "Stacked Histogram", "Stacked Bar", "Density (overlaid)",
                   "Ridge plot", "Venn diagram", "UpSet plot", "Bubble chart",
-                  "Dot plot")
+                  "Dot plot", "PCA (scores)", "PCA (scree)")
+
+    #: The two halves of a PCA. Separate charts rather than one figure
+    #: with an inset, so each exports cleanly at publication size — and
+    #: because the scree is the check on whether the score plot is worth
+    #: reading at all, which deserves its own look.
+    PCA_SCORES = "PCA (scores)"
+    PCA_SCREE = "PCA (scree)"
+    PCA_CHARTS = (PCA_SCORES, PCA_SCREE)
 
     #: The set charts. Both read the X groups as the sets and the Color-by
     #: column as what is in them, so both need a Color-by column set.
@@ -697,7 +705,8 @@ class PlottingEngine:
                        curve_measure="None", replicate_col=None,
                        curve_model=None, log_x=False, smooth_error=True,
                        error_centre=None, fold_band=None, size_col=None,
-                       dot_sort=True):
+                       dot_sort=True, pc_x=1, pc_y=2, pca_loadings=True,
+                       pca_ellipses=False, pca_features=None):
         """Generates plots while respecting active application theme states and overlays stars."""
         ax.clear()
         # Whatever the last chart recorded for the click inspector is gone
@@ -874,6 +883,18 @@ class PlottingEngine:
                     resolved_palette, text_color, grid_color,
                     color_categories if hue_col else None,
                     log_scale=log_scale)
+            elif plot_type == PlottingEngine.PCA_SCORES:
+                PlottingEngine._draw_pca_scores(
+                    df, x_col, y_col, hue_col, ax, resolved_palette,
+                    text_color, grid_color,
+                    levels=color_categories if hue_col else group_order,
+                    group_colors=group_colors, pc_x=pc_x, pc_y=pc_y,
+                    show_loadings=pca_loadings, show_ellipses=pca_ellipses,
+                    pca_features=pca_features)
+            elif plot_type == PlottingEngine.PCA_SCREE:
+                PlottingEngine._draw_pca_scree(
+                    df, x_col, y_col, hue_col, ax, resolved_palette,
+                    text_color, grid_color, pca_features=pca_features)
             elif plot_type == "Dot plot":
                 PlottingEngine._draw_dotplot(
                     df, x_col, y_col, hue_col, ax, resolved_palette,
@@ -2397,6 +2418,402 @@ class PlottingEngine:
         ax.spines["bottom"].set_color(text_color)
         ax.tick_params(axis="y", length=0, colors=text_color)
         ax.tick_params(axis="x", colors=text_color)
+
+    # ------------------------------------------------------------------
+    # Principal component analysis
+    # ------------------------------------------------------------------
+    #
+    # One point per row, not per group. A PCA of group means would throw
+    # away the replicate spread, which for plate-reader data is most of
+    # what the plot is for — whether replicates of a condition sit
+    # together is the first thing anyone looks at.
+    #
+    # Computed with numpy's SVD rather than scikit-learn: it is the same
+    # decomposition, and the app already ships numpy. Adding sklearn to
+    # the bundle for one matrix factorisation would cost ~80 MB.
+
+    #: Columns whose names say they index a reading rather than being one.
+    #: Used only to decide what the feature chooser starts with ticked —
+    #: never to filter silently. A replicate number carried into a PCA as
+    #: if it were a measurement adds a whole axis of nothing, and it is
+    #: the single easiest way to get a PCA quietly wrong; but the call is
+    #: the user's, so the box is there to be re-ticked.
+    PCA_INDEX_LIKE = ("replicate", "rep", "well", "row", "col", "column",
+                      "index", "plate", "sample number", "n", "id",
+                      "position", "cycle", "read")
+
+    @staticmethod
+    def pca_feature_default(name):
+        """True when *name* should start ticked in the feature chooser."""
+        key = str(name).strip().lower()
+        return not (key in PlottingEngine.PCA_INDEX_LIKE
+                    or key.replace("_", " ") in PlottingEngine.PCA_INDEX_LIKE
+                    or key.replace(".", " ") in PlottingEngine.PCA_INDEX_LIKE)
+
+    @staticmethod
+    def _pca_matrix(df, x_col, y_col, hue_col, features=None):
+        """The feature matrix for a PCA, z-scored, with its rows intact.
+
+        Returns ``(frame, X, features, notes)`` — *frame* being the rows
+        that survived, aligned with *X*, so a point can be traced back to
+        the reading behind it.
+
+        Every numeric column is a feature, which is the same rule the
+        heatmap and dendrogram already use. Rows with a gap anywhere are
+        dropped, because a PCA has no way to place an incomplete row, and
+        constant columns are dropped too: they contribute no variance and
+        dividing by their zero spread would be arithmetic on nothing.
+        Both counts are reported on the plot rather than silently applied.
+        """
+        notes = []
+        label_cols = {c for c in (x_col, hue_col) if c}
+        if features:
+            # Chosen in the Features box. Intersected with what is
+            # actually here, because a filter or a fold-change step can
+            # leave the current frame without a column the box still
+            # lists.
+            features = [c for c in features
+                        if c in df.columns
+                        and pd.api.types.is_numeric_dtype(df[c])]
+        else:
+            features = [c for c in df.columns
+                        if c not in label_cols
+                        and not str(c).startswith("_")
+                        and pd.api.types.is_numeric_dtype(df[c])
+                        and PlottingEngine.pca_feature_default(c)]
+            if y_col in df.columns and y_col not in features \
+                    and pd.api.types.is_numeric_dtype(df[y_col]):
+                features = [y_col] + features
+        features = list(dict.fromkeys(features))
+        if len(features) < 2:
+            return None, None, features, notes
+
+        frame = df[list(label_cols) + features].copy()
+        for c in features:
+            frame[c] = pd.to_numeric(frame[c], errors="coerce")
+
+        before = len(frame)
+        frame = frame.dropna(subset=features)
+        if len(frame) < before:
+            notes.append(f"{before - len(frame)} row(s) with missing values "
+                         f"left out")
+
+        if frame.empty:
+            # Every row had a gap somewhere. Returning here rather than
+            # falling through: the standard deviation of no rows is a
+            # numpy warning and a matrix of NaN, neither of which the
+            # caller can do anything useful with.
+            return frame, None, features, notes
+
+        values = frame[features].to_numpy(float)
+        spread = values.std(axis=0, ddof=0)
+        keep = spread > 0
+        if not keep.all():
+            dropped = [f for f, k in zip(features, keep) if not k]
+            notes.append(f"constant column(s) left out: "
+                         f"{', '.join(map(str, dropped[:4]))}"
+                         f"{'…' if len(dropped) > 4 else ''}")
+            features = [f for f, k in zip(features, keep) if k]
+            values = values[:, keep]
+            spread = spread[keep]
+
+        if values.shape[1] < 2 or values.shape[0] < 3:
+            return frame, None, features, notes
+
+        # Standardised, not merely centred: OD600 near 0.5 and a
+        # fluorescence reading in the thousands are the usual case here,
+        # and on raw units the fluorescence column would be PC1 by itself
+        # — an artefact of the axis labels, not a finding.
+        X = (values - values.mean(axis=0)) / spread
+        return frame, X, features, notes
+
+    @staticmethod
+    def _pca_fit(X):
+        """``(scores, loadings, explained)`` from the SVD of *X*.
+
+        The sign of a principal component is arbitrary — the same data can
+        come back mirrored — so each component is flipped to make its
+        largest loading positive. Without that, re-drawing after changing
+        a filter can turn the plot upside down and look like the result
+        changed when nothing did.
+        """
+        U, S, Vt = np.linalg.svd(X, full_matrices=False)
+        scores = U * S
+        loadings = Vt.T
+        for i in range(loadings.shape[1]):
+            j = int(np.argmax(np.abs(loadings[:, i])))
+            if loadings[j, i] < 0:
+                loadings[:, i] *= -1.0
+                scores[:, i] *= -1.0
+        var = S ** 2
+        explained = var / var.sum() if var.sum() else np.zeros_like(var)
+        return scores, loadings, explained
+
+    @staticmethod
+    def _pca_ellipse(ax, xs, ys, colour, n_std=2.0):
+        """A 95% confidence ellipse for one group's scores.
+
+        Drawn from the covariance of the group's points, which is what
+        makes it an ellipse at an angle rather than a circle: the two
+        components are uncorrelated across the whole dataset, but within
+        one group they need not be.
+        """
+        from matplotlib.patches import Ellipse
+
+        xs = np.asarray(xs, float)
+        ys = np.asarray(ys, float)
+        if len(xs) < 3:
+            return
+        cov = np.cov(xs, ys)
+        if not np.all(np.isfinite(cov)):
+            return
+        vals, vecs = np.linalg.eigh(cov)
+        if np.any(vals <= 0):
+            return
+        order = vals.argsort()[::-1]
+        vals, vecs = vals[order], vecs[:, order]
+        angle = np.degrees(np.arctan2(vecs[1, 0], vecs[0, 0]))
+        width, height = 2 * n_std * np.sqrt(vals)
+        ax.add_patch(Ellipse((xs.mean(), ys.mean()), width, height,
+                             angle=angle, facecolor=colour, alpha=0.10,
+                             edgecolor=colour, linewidth=1.0, zorder=1))
+
+    @staticmethod
+    def _draw_pca_scores(df, x_col, y_col, hue_col, ax, palette, text_color,
+                         grid_color, levels=None, group_colors=None,
+                         pc_x=1, pc_y=2, show_loadings=True,
+                         show_ellipses=False, pca_features=None):
+        """PCA score plot — one point per row, coloured by group."""
+        ax.grid(True, linestyle=":", alpha=0.35, color=grid_color)
+
+        frame, X, features, notes = PlottingEngine._pca_matrix(
+            df, x_col, y_col, hue_col, pca_features)
+        if X is None:
+            why = (f"A PCA needs at least two numeric columns and three "
+                   f"complete rows.\nFound {len(features)} usable numeric "
+                   f"column(s)"
+                   + (f" and {len(frame)} complete row(s)" if frame is not None
+                      else "") + ".")
+            if notes:
+                why += "\n" + "; ".join(notes)
+            ax.text(0.5, 0.5, why, ha="center", va="center",
+                    transform=ax.transAxes, color=text_color, fontsize=10,
+                    wrap=True)
+            return
+
+        scores, loadings, explained = PlottingEngine._pca_fit(X)
+        n_pc = scores.shape[1]
+        # Asked for a component that does not exist — with three features
+        # there is no PC4. Fall back rather than refuse, and say so.
+        ix, iy = int(pc_x) - 1, int(pc_y) - 1
+        if ix >= n_pc or iy >= n_pc or ix < 0 or iy < 0 or ix == iy:
+            notes.append(f"only {n_pc} component(s) available — showing "
+                         f"PC1 vs PC2")
+            ix, iy = 0, min(1, n_pc - 1)
+
+        sx, sy = scores[:, ix], scores[:, iy]
+
+        colour_col = hue_col or x_col
+        if colour_col in frame.columns:
+            keys = list(levels) if levels else None
+            present = list(pd.unique(frame[colour_col].astype(str)))
+            if keys:
+                keys = [str(k) for k in keys if str(k) in present]
+                keys += [k for k in present if k not in keys]
+            else:
+                keys = present
+        else:
+            keys = []
+
+        for i, key in enumerate(keys):
+            colour = (group_colors or {}).get(key) or palette[i % len(palette)]
+            mask = (frame[colour_col].astype(str) == key).to_numpy()
+            if not mask.any():
+                continue
+            if show_ellipses:
+                PlottingEngine._pca_ellipse(ax, sx[mask], sy[mask], colour)
+            ax.scatter(sx[mask], sy[mask], s=46, color=colour,
+                       edgecolor="white", linewidth=0.6, zorder=3,
+                       label=str(key))
+        if not keys:
+            ax.scatter(sx, sy, s=46, color=palette[0], edgecolor="white",
+                       linewidth=0.6, zorder=3)
+
+        if show_loadings and len(features) <= 25:
+            # Scaled to the cloud rather than drawn in loading units: the
+            # arrows are directions, and on their own scale (max 1) they
+            # would be invisible beside scores that run to ±4.
+            #
+            # Scaled per axis, against each axis's own reach. One combined
+            # reach is wrong whenever the two components differ in spread
+            # — an arrow pointing mostly along the shorter axis then gets
+            # scaled by the longer one and shoots off the top of the plot,
+            # taking its label over the title with it.
+            lx, ly = loadings[:, ix], loadings[:, iy]
+            reach_x = np.abs(sx).max() or 1.0
+            reach_y = np.abs(sy).max() or 1.0
+            scale = 0.70 * min(reach_x / max(np.abs(lx).max(), 1e-12),
+                               reach_y / max(np.abs(ly).max(), 1e-12))
+
+            # Two measurements that move together give near-collinear
+            # arrows whose labels land on top of each other. Walking them
+            # in angle order and pushing a label further out when it
+            # crowds the previous one is cruder than a real label solver,
+            # but it is predictable and costs nothing.
+            tips = [(np.arctan2(dy, dx), i)
+                    for i, (dx, dy) in enumerate(zip(lx, ly))
+                    if np.isfinite(dx) and np.isfinite(dy)]
+            tips.sort()
+            crowding, last_angle, step = {}, None, 0
+            for angle, i in tips:
+                step = step + 1 if (last_angle is not None
+                                    and abs(angle - last_angle) < 0.22) else 0
+                crowding[i] = step
+                last_angle = angle
+
+            for i, (name, dx, dy) in enumerate(zip(features, lx, ly)):
+                if not np.isfinite(dx) or not np.isfinite(dy):
+                    continue
+                tip = (dx * scale, dy * scale)
+                ax.annotate("", xy=tip, xytext=(0, 0),
+                            arrowprops=dict(arrowstyle="-|>", linewidth=1.2,
+                                            color=text_color, alpha=0.55,
+                                            shrinkA=0, shrinkB=0), zorder=2)
+                # Offset in points, not in data units: a nudge measured as
+                # a fraction of the arrow's own length is nothing at all
+                # for a short arrow, which is exactly the case where two
+                # labels sit on top of each other.
+                length = np.hypot(dx, dy) or 1.0
+                ux, uy = dx / length, dy / length
+                ax.annotate(str(name), xy=tip, textcoords="offset points",
+                            xytext=(ux * 11 - uy * 12 * crowding[i],
+                                    uy * 11 + ux * 12 * crowding[i]),
+                            fontsize=8, color=text_color, alpha=0.85,
+                            ha="center", va="center", zorder=4,
+                            annotation_clip=False)
+
+        PlottingEngine._register_pca_points(ax, frame, sx, sy, colour_col,
+                                            ix, iy, explained)
+
+        ax.axhline(0, color=text_color, linewidth=0.7, alpha=0.30, zorder=0)
+        ax.axvline(0, color=text_color, linewidth=0.7, alpha=0.30, zorder=0)
+        ax.set_xlabel(f"PC{ix + 1}  ({explained[ix] * 100:.1f}% of variance)",
+                      fontsize=11, fontweight="bold", color=text_color)
+        ax.set_ylabel(f"PC{iy + 1}  ({explained[iy] * 100:.1f}% of variance)",
+                      fontsize=11, fontweight="bold", color=text_color)
+        ax.set_title(f"PCA of {len(features)} measurements "
+                     f"({len(frame)} rows)", fontsize=13, fontweight="bold",
+                     pad=14, color=text_color)
+
+        if keys:
+            leg = ax.legend(title=colour_col, fontsize=8.5, title_fontsize=9,
+                            frameon=False, loc="best")
+            leg.get_title().set_color(text_color)
+            for t, key in zip(leg.get_texts(), keys):
+                t.set_color(text_color)
+                t.set_picker(True)
+                t.set_url("group_color:" + str(key))
+
+        caption = (f"Standardised (z-scored) before decomposition; "
+                   f"PC{ix + 1}+PC{iy + 1} carry "
+                   f"{(explained[ix] + explained[iy]) * 100:.1f}% of the total")
+        if notes:
+            caption += " — " + "; ".join(notes)
+        ax.text(0.99, 0.01, caption, transform=ax.transAxes, ha="right",
+                va="bottom", fontsize=7, color=text_color, alpha=0.75,
+                style="italic")
+        PlottingEngine._style_spines(ax, text_color)
+
+    @staticmethod
+    def _register_pca_points(ax, frame, sx, sy, colour_col, ix, iy,
+                             explained):
+        """Make each PCA point clickable, as every other chart's are.
+
+        The component scores are added to the row's own columns, because
+        "which point is this" and "where does it sit on PC1" are the two
+        questions a score plot raises, and the second is answered nowhere
+        else in the app.
+        """
+        shown = frame.copy()
+        shown[f"PC{ix + 1} score"] = sx
+        shown[f"PC{iy + 1} score"] = sy
+        fields = [c for c in shown.columns if c != colour_col]
+        register_points(ax, sx, sy, shown, label_col=colour_col,
+                        fields=fields)
+
+    @staticmethod
+    def _draw_pca_scree(df, x_col, y_col, hue_col, ax, palette, text_color,
+                        grid_color, pca_features=None):
+        """How much variance each component carries, and the running total.
+
+        The companion to the score plot, and the check on it: a score plot
+        is only worth reading if the first two components hold a decent
+        share of the variance, and this is where that is visible.
+        """
+        ax.grid(True, axis="y", linestyle=":", alpha=0.35, color=grid_color)
+
+        frame, X, features, notes = PlottingEngine._pca_matrix(
+            df, x_col, y_col, hue_col, pca_features)
+        if X is None:
+            ax.text(0.5, 0.5,
+                    f"A PCA needs at least two numeric columns and three "
+                    f"complete rows.\nFound {len(features)} usable numeric "
+                    f"column(s).",
+                    ha="center", va="center", transform=ax.transAxes,
+                    color=text_color, fontsize=10, wrap=True)
+            return
+
+        _, _, explained = PlottingEngine._pca_fit(X)
+        pct = explained * 100.0
+        running = np.cumsum(pct)
+        xs = np.arange(1, len(pct) + 1)
+
+        ax.bar(xs, pct, color=palette[0], edgecolor="white", width=0.68,
+               zorder=3, label="Each component")
+        for x, v in zip(xs, pct):
+            ax.text(x, v, f"{v:.1f}%", ha="center", va="bottom", fontsize=8,
+                    color=text_color)
+
+        twin = ax.twinx()
+        twin.plot(xs, running, marker="o", markersize=5, linewidth=1.6,
+                  color=palette[min(2, len(palette) - 1)], zorder=4,
+                  label="Cumulative")
+        twin.set_ylim(0, 105)
+        twin.set_ylabel("Cumulative variance (%)", fontsize=10,
+                        fontweight="bold", color=text_color)
+        twin.tick_params(colors=text_color)
+        for side in ("top", "left", "bottom"):
+            twin.spines[side].set_visible(False)
+        twin.spines["right"].set_color(text_color)
+        # A common rule of thumb, drawn so it can be judged rather than
+        # taken on trust.
+        twin.axhline(80, color=text_color, linewidth=0.9, alpha=0.4,
+                     linestyle=(0, (4, 3)))
+        twin.text(xs[-1], 80, " 80%", fontsize=7.5, color=text_color,
+                  alpha=0.75, va="center")
+
+        ax.set_xticks(xs)
+        ax.set_xticklabels([f"PC{i}" for i in xs])
+        ax.set_xlabel("Component", fontsize=11, fontweight="bold",
+                      color=text_color)
+        ax.set_ylabel("Variance explained (%)", fontsize=11,
+                      fontweight="bold", color=text_color)
+        ax.set_title(f"PCA scree — {len(features)} measurements, "
+                     f"{len(frame)} rows", fontsize=13, fontweight="bold",
+                     pad=14, color=text_color)
+        ax.tick_params(colors=text_color)
+        enough = int(np.searchsorted(running, 80.0) + 1)
+        caption = (f"{enough} component(s) reach 80% of the variance"
+                   + (" — " + "; ".join(notes) if notes else ""))
+        # Middle-right, not the top corner: the cumulative curve ends up
+        # there and the two overprint.
+        ax.text(0.99, 0.46, caption, transform=ax.transAxes, ha="right",
+                va="center", fontsize=7, color=text_color, alpha=0.75,
+                style="italic")
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(text_color)
 
     # Dodge width used by each chart type when a Color-By column is set
     # (where each colour's bar/box sits inside its x group)
