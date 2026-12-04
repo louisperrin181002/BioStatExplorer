@@ -166,6 +166,9 @@ class PlottingEngine:
     #: with an inset, so each exports cleanly at publication size — and
     #: because the scree is the check on whether the score plot is worth
     #: reading at all, which deserves its own look.
+    #: The replicate count added when rows are averaged by group, so a
+    #: clicked point can say how many readings are behind it.
+    PCA_N_COL = "n averaged"
     PCA_SCORES = "PCA (scores)"
     PCA_SCREE = "PCA (scree)"
     PCA_CHARTS = (PCA_SCORES, PCA_SCREE)
@@ -706,7 +709,8 @@ class PlottingEngine:
                        curve_model=None, log_x=False, smooth_error=True,
                        error_centre=None, fold_band=None, size_col=None,
                        dot_sort=True, pc_x=1, pc_y=2, pca_loadings=True,
-                       pca_ellipses=False, pca_features=None):
+                       pca_ellipses=False, pca_features=None,
+                       pca_aggregate=False, pca_centroids=False):
         """Generates plots while respecting active application theme states and overlays stars."""
         ax.clear()
         # Whatever the last chart recorded for the click inspector is gone
@@ -890,11 +894,13 @@ class PlottingEngine:
                     levels=color_categories if hue_col else group_order,
                     group_colors=group_colors, pc_x=pc_x, pc_y=pc_y,
                     show_loadings=pca_loadings, show_ellipses=pca_ellipses,
-                    pca_features=pca_features)
+                    pca_features=pca_features, aggregate=pca_aggregate,
+                    show_centroids=pca_centroids)
             elif plot_type == PlottingEngine.PCA_SCREE:
                 PlottingEngine._draw_pca_scree(
                     df, x_col, y_col, hue_col, ax, resolved_palette,
-                    text_color, grid_color, pca_features=pca_features)
+                    text_color, grid_color, pca_features=pca_features,
+                    aggregate=pca_aggregate)
             elif plot_type == "Dot plot":
                 PlottingEngine._draw_dotplot(
                     df, x_col, y_col, hue_col, ax, resolved_palette,
@@ -2451,12 +2457,20 @@ class PlottingEngine:
                     or key.replace(".", " ") in PlottingEngine.PCA_INDEX_LIKE)
 
     @staticmethod
-    def _pca_matrix(df, x_col, y_col, hue_col, features=None):
+    def _pca_matrix(df, x_col, y_col, hue_col, features=None,
+                    aggregate=False):
         """The feature matrix for a PCA, z-scored, with its rows intact.
 
         Returns ``(frame, X, features, notes)`` — *frame* being the rows
         that survived, aligned with *X*, so a point can be traced back to
         the reading behind it.
+
+        *aggregate*: average the features within each group first, so one
+        group is one row. Replicate-level data usually wants this — four
+        wells of one strain are four readings of one thing, and leaving
+        them separate makes a cloud whose spread is pipetting rather than
+        biology. Averaging happens **before** standardising, so the
+        z-scores describe the spread between groups and not within them.
 
         Every numeric column is a feature, which is the same rule the
         heatmap and dendrogram already use. Rows with a gap anywhere are
@@ -2504,6 +2518,20 @@ class PlottingEngine:
             # numpy warning and a matrix of NaN, neither of which the
             # caller can do anything useful with.
             return frame, None, features, notes
+
+        if aggregate:
+            group_col = hue_col or x_col
+            if group_col not in frame.columns:
+                notes.append("nothing to average by — no group column")
+            else:
+                n_rows = len(frame)
+                grouped = frame.groupby(frame[group_col].astype(str),
+                                        sort=False)
+                averaged = grouped[features].mean()
+                averaged[PlottingEngine.PCA_N_COL] = grouped.size()
+                frame = averaged.reset_index()
+                notes.append(f"{n_rows} rows averaged into "
+                             f"{len(frame)} group(s)")
 
         values = frame[features].to_numpy(float)
         spread = values.std(axis=0, ddof=0)
@@ -2582,12 +2610,20 @@ class PlottingEngine:
     def _draw_pca_scores(df, x_col, y_col, hue_col, ax, palette, text_color,
                          grid_color, levels=None, group_colors=None,
                          pc_x=1, pc_y=2, show_loadings=True,
-                         show_ellipses=False, pca_features=None):
-        """PCA score plot — one point per row, coloured by group."""
+                         show_ellipses=False, pca_features=None,
+                         aggregate=False, show_centroids=False):
+        """PCA score plot — one point per row, coloured by group.
+
+        *aggregate* makes it one point per group instead; *show_centroids*
+        keeps every row but marks each group's mean position. The two are
+        different questions — "where does this group sit" and "where does
+        it sit relative to its own scatter" — and only the second needs
+        the replicates on the plot.
+        """
         ax.grid(True, linestyle=":", alpha=0.35, color=grid_color)
 
         frame, X, features, notes = PlottingEngine._pca_matrix(
-            df, x_col, y_col, hue_col, pca_features)
+            df, x_col, y_col, hue_col, pca_features, aggregate=aggregate)
         if X is None:
             why = (f"A PCA needs at least two numeric columns and three "
                    f"complete rows.\nFound {len(features)} usable numeric "
@@ -2635,6 +2671,12 @@ class PlottingEngine:
             ax.scatter(sx[mask], sy[mask], s=46, color=colour,
                        edgecolor="white", linewidth=0.6, zorder=3,
                        label=str(key))
+            # Averaging already put the group at its mean, so a centroid
+            # would be a second marker on the same spot.
+            if show_centroids and not aggregate and mask.sum() > 1:
+                ax.scatter(sx[mask].mean(), sy[mask].mean(), s=230,
+                           marker="o", facecolor=colour, edgecolor="white",
+                           linewidth=1.8, alpha=0.95, zorder=5)
         if not keys:
             ax.scatter(sx, sy, s=46, color=palette[0], edgecolor="white",
                        linewidth=0.6, zorder=3)
@@ -2702,8 +2744,9 @@ class PlottingEngine:
         ax.set_ylabel(f"PC{iy + 1}  ({explained[iy] * 100:.1f}% of variance)",
                       fontsize=11, fontweight="bold", color=text_color)
         ax.set_title(f"PCA of {len(features)} measurements "
-                     f"({len(frame)} rows)", fontsize=13, fontweight="bold",
-                     pad=14, color=text_color)
+                     + (f"({len(frame)} groups, averaged)" if aggregate
+                        else f"({len(frame)} rows)"),
+                     fontsize=13, fontweight="bold", pad=14, color=text_color)
 
         if keys:
             leg = ax.legend(title=colour_col, fontsize=8.5, title_fontsize=9,
@@ -2743,7 +2786,7 @@ class PlottingEngine:
 
     @staticmethod
     def _draw_pca_scree(df, x_col, y_col, hue_col, ax, palette, text_color,
-                        grid_color, pca_features=None):
+                        grid_color, pca_features=None, aggregate=False):
         """How much variance each component carries, and the running total.
 
         The companion to the score plot, and the check on it: a score plot
@@ -2753,7 +2796,7 @@ class PlottingEngine:
         ax.grid(True, axis="y", linestyle=":", alpha=0.35, color=grid_color)
 
         frame, X, features, notes = PlottingEngine._pca_matrix(
-            df, x_col, y_col, hue_col, pca_features)
+            df, x_col, y_col, hue_col, pca_features, aggregate=aggregate)
         if X is None:
             ax.text(0.5, 0.5,
                     f"A PCA needs at least two numeric columns and three "

@@ -110,6 +110,80 @@ check("restoring a saved figure brings them back",
       w.pc_y_spin.value() == 3 and w.pca_ellipses_cb.isChecked(),
       f"pc_y={w.pc_y_spin.value()} ell={w.pca_ellipses_cb.isChecked()}")
 
+# --- averaging by group, and group centroids -------------------------------
+w.chart_selector.setCurrentText(PE.PCA_SCORES)
+w.pca_ellipses_cb.setChecked(False)
+w.pca_centroids_cb.setChecked(False)
+w.pca_aggregate_cb.setChecked(False)
+w._sync_control_visibility(); w.update_plot()
+
+
+def n_points():
+    return sum(len(c.get_offsets()) for c in w.ax.collections)
+
+
+check("both new controls are shown for PCA scores",
+      not w.pca_aggregate_cb.isHidden() and not w.pca_centroids_cb.isHidden())
+per_row = n_points()
+check(f"one point per row by default ({per_row})", per_row == 18, per_row)
+
+w.pca_centroids_cb.setChecked(True)
+w.update_plot()
+with_cent = n_points()
+check(f"centroids add one marker per group ({with_cent})",
+      with_cent == 18 + 3, with_cent)
+
+w.pca_centroids_cb.setChecked(False)
+w.pca_aggregate_cb.setChecked(True)
+w._sync_control_visibility(); w.update_plot()
+averaged = n_points()
+check(f"averaging gives one point per group ({averaged})", averaged == 3,
+      averaged)
+check("the title says the rows were averaged",
+      "averaged" in w.ax.get_title(), w.ax.get_title())
+check("the caption reports how many rows went in",
+      any("averaged into" in t.get_text() for t in w.ax.texts),
+      [t.get_text()[:50] for t in w.ax.texts])
+# Averaging leaves nothing for a centroid to mark or an ellipse to
+# surround, so neither is offered while it is on.
+check("the centroid control is hidden while averaging",
+      w.pca_centroids_cb.isHidden())
+check("the ellipse control is disabled while averaging",
+      not w.pca_ellipses_cb.isEnabled())
+
+# the averaged values must be the group means, not something else
+means = df.groupby("Condition")[["GFP", "mKate", "OD600"]].mean()
+frame2, X2, feats2, notes2 = PE._pca_matrix(df, "Condition", "GFP", None,
+                                            ["GFP", "mKate", "OD600"],
+                                            aggregate=True)
+check("averaged features equal the group means",
+      np.allclose(frame2.sort_values("Condition")[["GFP", "mKate", "OD600"]]
+                  .to_numpy(), means.sort_index().to_numpy()))
+check("the replicate count is carried",
+      PE.PCA_N_COL in frame2.columns and set(frame2[PE.PCA_N_COL]) == {6},
+      list(frame2.columns))
+
+# averaging changes the matrix, so it applies to the scree too
+w.chart_selector.setCurrentText(PE.PCA_SCREE)
+w._sync_control_visibility(); w.update_plot()
+check("averaging stays available on the scree",
+      not w.pca_aggregate_cb.isHidden())
+check("the scree still draws when averaging", len(w.ax.patches) >= 2,
+      len(w.ax.patches))
+
+w.chart_selector.setCurrentText(PE.PCA_SCORES)
+w.pca_centroids_cb.setChecked(True)
+spec2 = w.plot_spec()
+check("spec records the two new settings",
+      spec2["pca_aggregate"] is True and spec2["pca_centroids"] is True,
+      {k: spec2[k] for k in ("pca_aggregate", "pca_centroids")})
+w.pca_aggregate_cb.setChecked(False); w.pca_centroids_cb.setChecked(False)
+w._apply_spec(spec2)
+check("restoring brings the two new settings back",
+      w.pca_aggregate_cb.isChecked() and w.pca_centroids_cb.isChecked())
+w.pca_aggregate_cb.setChecked(False); w.pca_centroids_cb.setChecked(False)
+w._sync_control_visibility()
+
 # a non-PCA chart must hide all of it again
 w.chart_selector.setCurrentText("Box + Swarm")
 w._sync_control_visibility()

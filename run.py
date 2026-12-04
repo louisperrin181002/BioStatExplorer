@@ -748,6 +748,24 @@ class BioStatExplorer(QMainWindow):
             "A confidence ellipse per group, drawn where a group has at "
             "least three points.")
         f.addRow("", self.pca_ellipses_cb)
+        # Replicate-level data is the usual case here, and four wells of
+        # one strain are four readings of one thing: left separate they
+        # make a cloud whose spread is pipetting rather than biology.
+        self.pca_aggregate_cb = check("Average by group (one point each)")
+        self.pca_aggregate_cb.setToolTip(
+            "Average the ticked measurements within each group first, so "
+            "every group becomes a single point. The averaging happens "
+            "before standardising, so the components describe the spread "
+            "between groups rather than within them.")
+        self.pca_aggregate_cb.toggled.connect(self._sync_control_visibility)
+        f.addRow("", self.pca_aggregate_cb)
+        self.pca_centroids_cb = check("Show group centroids")
+        self.pca_centroids_cb.setToolTip(
+            "Keep every row, and mark each group's mean position with a "
+            "larger round marker — the group's place and its own scatter "
+            "in one plot. Not offered while averaging by group, which "
+            "puts each group at its mean already.")
+        f.addRow("", self.pca_centroids_cb)
 
         self.hue_selector = combo(self.update_plot)
         self.hue_selector.setToolTip("Splits each X group into coloured bars/boxes")
@@ -2001,7 +2019,10 @@ class BioStatExplorer(QMainWindow):
             "and a point far along an arrow is high in it. Everything is "
             "z-scored first, so a channel reading in the thousands does "
             "not outvote an OD. Click a point to read the row behind it, "
-            "its component scores included.",
+            "its component scores included. With replicates, "
+            "<b>Average by group</b> gives one point per group instead — "
+            "often what you want, since the scatter within a group is "
+            "usually pipetting rather than biology.",
         PlottingEngine.PCA_SCREE:
             "How much of the variance each component carries, with the "
             "running total. The check on the score plot: if PC1 and PC2 "
@@ -2094,8 +2115,18 @@ class BioStatExplorer(QMainWindow):
         # The scree shows every component at once, so choosing two axes
         # and drawing arrows mean nothing there.
         for w in (self._pc_axes_label, self._pc_axes_widget,
-                  self.pca_loadings_cb, self.pca_ellipses_cb):
+                  self.pca_loadings_cb, self.pca_ellipses_cb,
+                  self.pca_centroids_cb):
             w.setVisible(chart == PlottingEngine.PCA_SCORES)
+        # Averaging changes the matrix itself, so it belongs to the scree
+        # plot as much as to the scores.
+        self.pca_aggregate_cb.setVisible(pca)
+        # One point per group leaves nothing for a centroid to mark, and
+        # nothing for an ellipse to be drawn around.
+        averaging = pca and self.pca_aggregate_cb.isChecked()
+        if averaging:
+            self.pca_centroids_cb.setVisible(False)
+        self.pca_ellipses_cb.setEnabled(not averaging)
         self._fold_band_widget.setVisible(chart == "Model vs Measured")
         self.fold_band_spin.setEnabled(self.fold_band_cb.isChecked())
         for w in [self._break_section, self.axis_break_cb] + self._break_rows:
@@ -2658,6 +2689,8 @@ class BioStatExplorer(QMainWindow):
             "pc_y": self.pc_y_spin.value(),
             "pca_loadings": self.pca_loadings_cb.isChecked(),
             "pca_ellipses": self.pca_ellipses_cb.isChecked(),
+            "pca_aggregate": self.pca_aggregate_cb.isChecked(),
+            "pca_centroids": self.pca_centroids_cb.isChecked(),
             "hue": self.get_hue(),
             "reference": self.get_reference(),
             "pairing": self.get_pairing_col(),
@@ -2743,6 +2776,8 @@ class BioStatExplorer(QMainWindow):
             pc_x=spec.get("pc_x", 1), pc_y=spec.get("pc_y", 2),
             pca_loadings=spec.get("pca_loadings", True),
             pca_ellipses=spec.get("pca_ellipses", False),
+            pca_aggregate=spec.get("pca_aggregate", False),
+            pca_centroids=spec.get("pca_centroids", False),
             log_x=bool(spec.get("log_x")))
         return y_col
 
@@ -3144,6 +3179,10 @@ class BioStatExplorer(QMainWindow):
                 spinbox.blockSignals(False)
         for cb, key, fallback in ((self.pca_loadings_cb, "pca_loadings", True),
                                   (self.pca_ellipses_cb, "pca_ellipses",
+                                   False),
+                                  (self.pca_aggregate_cb, "pca_aggregate",
+                                   False),
+                                  (self.pca_centroids_cb, "pca_centroids",
                                    False)):
             if key in sp:
                 cb.blockSignals(True)
@@ -3665,6 +3704,34 @@ def selftest():
         PlottingEngine.generate_plot(pca_df, chart, "g", "x1", ax_p,
                                      pca_ellipses=True)
         checks["pca"] = checks["pca"] and bool(ax_p.get_title())
+        plt.close(fig_p)
+    # Averaging by group: 30 rows over 3 groups must give exactly 3
+    # points, carry the replicate count, and average *before* z-scoring
+    # — which is what comparing the frame against pandas' own group
+    # means checks.
+    g_frame, g_Z, _gf, g_notes = PlottingEngine._pca_matrix(
+        pca_df, "g", "x1", None, aggregate=True)
+    want = pca_df.groupby("g")["x1"].mean().sort_index().to_numpy()
+    got = g_frame.sort_values("g")["x1"].to_numpy()
+    checks["pca_group"] = (
+        g_Z is not None and g_Z.shape == (3, 3) and len(g_frame) == 3
+        and PlottingEngine.PCA_N_COL in g_frame.columns
+        and int(g_frame[PlottingEngine.PCA_N_COL].iloc[0]) == 10
+        and np.allclose(got, want)
+        and any("averaged" in n for n in g_notes)
+        and abs(float(g_Z.mean())) < 1e-9)
+    for agg, cen in ((True, False), (False, True)):
+        fig_p, ax_p = plt.subplots()
+        PlottingEngine.generate_plot(pca_df, PlottingEngine.PCA_SCORES, "g",
+                                     "x1", ax_p, pca_aggregate=agg,
+                                     pca_centroids=cen)
+        # Three groups averaged give three points; every row plus a
+        # centroid each gives thirty-three.
+        n_pts = sum(len(c.get_offsets()) for c in ax_p.collections)
+        checks["pca_group"] = checks["pca_group"] and (
+            (n_pts == 3) if agg else (n_pts == 33))
+        checks["pca_group"] = checks["pca_group"] and (
+            ("averaged" in ax_p.get_title()) == agg)
         plt.close(fig_p)
 
     import openpyxl, reportlab, statsmodels  # noqa: F401  (bundled?)
